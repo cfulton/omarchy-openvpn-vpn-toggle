@@ -1,36 +1,58 @@
 #!/bin/bash
 set -eEo pipefail
 
-# Output JSON status for Waybar
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONF_FILE="${SCRIPT_DIR}/vpn.conf"
+
 output_status() {
-  local status=$1
-  local tooltip=$2
-  echo "{\"text\":\"\",\"alt\":\"${status}\",\"class\":\"${status}\",\"tooltip\":\"${tooltip}\"}"
+  local alt="$1"
+  local text="$2"
+  local tooltip="$3"
+  echo "{\"text\":\"${text}\",\"alt\":\"${alt}\",\"class\":\"${alt}\",\"tooltip\":\"${tooltip}\"}"
 }
 
-# Source VPN configuration
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+catch_errors() {
+  output_status "error" "VPN?" "VPN status check failed"
+  exit 0
+}
 
-# Check if vpn.conf exists
-if [[ ! -f "${SCRIPT_DIR}/vpn.conf" ]]; then
-  output_status "none" "VPN config missing: vpn.conf not found"
+trap catch_errors ERR INT TERM
+
+if [[ ! -f "${CONF_FILE}" ]]; then
+  output_status "none" "" "VPN not configured. Right-click to select a profile."
   exit 0
 fi
 
-source "${SCRIPT_DIR}/vpn.conf"
+source "${CONF_FILE}"
 
-# Check if VPN_NAME is set
-if [[ -z "${VPN_NAME}" ]]; then
-  output_status "none" "VPN not configured: VPN_NAME not set"
+if [[ -z "${VPN_NAME:-}" ]]; then
+  output_status "none" "" "No VPN profile selected. Right-click to select a profile."
   exit 0
 fi
 
-# PID file to check if VPN is running
-PID_FILE="${SCRIPT_DIR}/vpn.pid"
+sessions_output=$(openvpn3 sessions-list 2>/dev/null || echo "")
 
-# Check if VPN is connected and output status for Waybar
-if [[ -f "${PID_FILE}" ]] && ps -p $(cat "${PID_FILE}") > /dev/null 2>&1; then
-  output_status "connected" "VPN Connected: ${VPN_NAME}"
+if [[ -z "${sessions_output}" ]] || echo "${sessions_output}" | grep -q "No sessions available"; then
+  output_status "disconnected" "" "${VPN_NAME}: Disconnected"
+  exit 0
+fi
+
+status_line=$(echo "${sessions_output}" | awk -v cfg="${VPN_NAME}" '
+  /Config name:/ {
+    val = $0; sub(/.*Config name:[[:space:]]*/, "", val)
+    in_block = (val == cfg) ? 1 : 0
+  }
+  in_block && /Status:/ { print; in_block = 0 }
+' | head -1)
+
+if [[ -z "${status_line}" ]]; then
+  output_status "disconnected" "" "${VPN_NAME}: Disconnected"
+elif echo "${status_line}" | grep -qi "Client connected"; then
+  output_status "connected" "" "${VPN_NAME}: Connected"
+elif echo "${status_line}" | grep -qi "auth\|Authenticat"; then
+  output_status "authenticating" "" "${VPN_NAME}: Authenticating — check your browser"
+elif echo "${status_line}" | grep -qi "Connecting\|Reconnecting"; then
+  output_status "connecting" "" "${VPN_NAME}: Connecting..."
 else
-  output_status "disconnected" "VPN Disconnected: ${VPN_NAME}"
+  output_status "disconnected" "" "${VPN_NAME}: Disconnected"
 fi

@@ -1,12 +1,12 @@
 #!/bin/bash
 set -eEo pipefail
 
-# WireGuard VPN Toggle Installer for Omarchy's Waybar
-# Based on: https://github.com/basecamp/omarchy/discussions/1366
-# 
+# OpenVPN3 VPN Toggle Installer for Omarchy's Waybar
+# Supports CloudConnexa SSO via user sessions (no sudo required)
+
 # Can be used as:
 # 1. Local install: ./install.sh
-# 2. One-liner: curl -fsSL https://raw.githubusercontent.com/JacobusXIII/omarchy-wireguard-vpn-toggle/main/install.sh | bash
+# 2. One-liner: curl -fsSL https://raw.githubusercontent.com/cfulton/omarchy-openvpn-vpn-toggle/main/install.sh | bash
 # 3. Uninstall: ./install.sh --uninstall
 
 # Colors for output
@@ -17,21 +17,19 @@ BLUE='\033[0;34m'
 NC='\033[0m'
 
 # GitHub configuration for one-liner mode
-GITHUB_USER="JacobusXIII"
-GITHUB_REPO="omarchy-wireguard-vpn-toggle"
-GITHUB_BRANCH="main"
+GITHUB_USER="cfulton"
+GITHUB_REPO="omarchy-openvpn-vpn-toggle"
+GITHUB_BRANCH="openvpn3"
 
 # Runtime configuration
-WAYBAR_OVPN_SELECTOR="custom-ovpn"
-WAYBAR_OVPN_MODULE_NAME="custom/ovpn"
+WAYBAR_OVPN_SELECTOR="custom-ovpn3"
+WAYBAR_OVPN_MODULE_NAME="custom/ovpn3"
 WAYBAR_CONFIG_DIR="${HOME}/.config/waybar"
 SCRIPTS_DIR="${WAYBAR_CONFIG_DIR}/scripts"
 OVPN_SCRIPTS_DIR="${SCRIPTS_DIR}/ovpn-toggle"
-VPN_CONFIGS_PATH="${HOME}/.config/openvpn"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo "/tmp")"
 REPO_SCRIPTS_DIR="${SCRIPT_DIR}/scripts"
 TEMP_INSTALL_DIR=""
-PID_FILE="${OVPN_SCRIPTS_DIR}/vpn.pid"
 
 # Error handling
 catch_errors() {
@@ -89,7 +87,7 @@ need_download() {
 download_repository() {
   print_info "Downloading repository..."
   
-  TEMP_INSTALL_DIR="/tmp/omarchy-wireguard-vpn-toggle-$$"
+  TEMP_INSTALL_DIR="/tmp/omarchy-openvpn-vpn-toggle-$$"
   
   # Try git clone first
   if command -v git &>/dev/null; then
@@ -130,7 +128,7 @@ download_repository() {
 # Uninstall logic
 uninstall() {
   echo -e "${BLUE}========================================${NC}"
-  echo -e "${BLUE}Uninstalling OpenVPN Toggle${NC}"
+  echo -e "${BLUE}Uninstalling OpenVPN3 Toggle${NC}"
   echo -e "${BLUE}========================================${NC}\n"
 
   # 1. Remove scripts
@@ -192,16 +190,6 @@ uninstall() {
     print_warning "style.css not found"
   fi
 
-  # 4. Remove sudoers rule
-  if [[ -f "/etc/sudoers.d/openvpn-vpn-toggle" ]]; then
-    print_info "Removing sudoers rule..."
-    if sudo rm "/etc/sudoers.d/openvpn-vpn-toggle"; then
-      print_success "Removed /etc/sudoers.d/openvpn-vpn-toggle"
-    else
-      print_error "Failed to remove sudoers rule"
-    fi
-  fi
-
   echo ""
   print_success "Uninstallation complete!"
   restart_waybar
@@ -216,7 +204,7 @@ main() {
   fi
 
   echo -e "${BLUE}========================================${NC}"
-  echo -e "${BLUE}OpenVPN Toggle for Omarchy${NC}"
+  echo -e "${BLUE}OpenVPN3 Toggle for Omarchy${NC}"
   echo -e "${BLUE}========================================${NC}\n"
 
   # Download repository if scripts not present
@@ -228,31 +216,28 @@ main() {
 
   # Check if running as root
   if [[ ${EUID} -eq 0 ]]; then
-    print_error "Please do not run this script as root. It will prompt for sudo when needed."
+    print_error "Please do not run this script as root."
     exit 1
   fi
 
   check_dependencies
-  check_openvpn_configs
+  check_openvpn3_configs
   create_waybar_directory
   verify_repo_scripts
   install_scripts
   create_vpn_config
   update_waybar_config
   update_waybar_styles
-  configure_firewall
-  configure_sudoers
   show_completion_message
   restart_waybar
 }
 check_dependencies() {
   print_info "Checking dependencies..."
 
-  local -a dependencies=("openvpn" "waybar" "jq")
   local -a missing_deps=()
 
-  if ! command -v openvpn &>/dev/null; then
-    missing_deps+=("openvpn")
+  if ! command -v openvpn3 &>/dev/null; then
+    missing_deps+=("openvpn3")
   fi
 
   if ! command -v waybar &>/dev/null; then
@@ -267,38 +252,34 @@ check_dependencies() {
     print_error "Missing dependencies: ${missing_deps[*]}"
     echo ""
     print_info "Install missing dependencies:"
-    echo "  sudo pacman -S openvpn waybar jq"
+    echo "  sudo pacman -S openvpn3 waybar jq"
     exit 1
   fi
 
   print_success "All dependencies are installed"
 }
 
-check_openvpn_configs() {
-  print_info "Checking for OpenVPN configurations..."
+check_openvpn3_configs() {
+  print_info "Checking for openvpn3 configurations..."
 
-  if [[ ! -d "${VPN_CONFIGS_PATH}" ]]; then
-    print_warning "OpenVPN configuration directory not found: ${VPN_CONFIGS_PATH}"
-    print_info "Creating directory..."
-    mkdir -p "${VPN_CONFIGS_PATH}"
-    chmod 755 "${VPN_CONFIGS_PATH}"
-  fi
+  local configs_output
+  configs_output=$(openvpn3 configs-list 2>/dev/null || echo "")
 
-  local ovpn_count
-  ovpn_count=$(find "${VPN_CONFIGS_PATH}" -maxdepth 1 -name "*.ovpn" 2>/dev/null | wc -l)
-  
-  if [[ ${ovpn_count} -eq 0 ]]; then
-    print_warning "No OpenVPN .ovpn files found in ${VPN_CONFIGS_PATH}"
-    print_info "You'll need to add .ovpn files to ${VPN_CONFIGS_PATH} before the VPN toggle will work."
-    print_info "Download them from your VPN provider (e.g., VPNBook, ProtonVPN, etc.)"
-    
+  if echo "${configs_output}" | grep -q "No configurations available"; then
+    print_warning "No VPN profiles imported into openvpn3 yet."
+    print_info "After installation, import your .ovpn file with:"
+    echo "  openvpn3 config-import --config /path/to/file.ovpn --name myconfig --persistent"
+    print_info "Or right-click the Waybar VPN icon to import interactively."
+    echo ""
     read -p "Continue anyway? (y/N) " -n 1 -r </dev/tty
     echo
     if [[ ! ${REPLY} =~ ^[Yy]$ ]]; then
       exit 1
     fi
   else
-    print_success "Found ${ovpn_count} OpenVPN configuration(s)"
+    local config_count
+    config_count=$(echo "${configs_output}" | awk 'NR==1 || /^-/ {next} /[^[:space:]]/ {count++} END {print count+0}')
+    print_success "Found ${config_count} openvpn3 configuration(s)"
   fi
 }
 
@@ -349,28 +330,28 @@ install_scripts() {
 
 create_vpn_config() {
   if [[ ! -f "${OVPN_SCRIPTS_DIR}/vpn.conf" ]]; then
-    local first_config
-    first_config=$(find "${VPN_CONFIGS_PATH}" -maxdepth 1 -name "*.ovpn" 2>/dev/null | head -n 1)
-    
+    local first_config=""
+    local configs_output
+    configs_output=$(openvpn3 configs-list 2>/dev/null || echo "")
+    first_config=$(echo "${configs_output}" | awk '
+      NR==1 || /^-/ { next }
+      {
+        sub(/[[:space:]]+[^[:space:]]+[[:space:]]*$/, "")
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+        if (length($0) > 0) { print; exit }
+      }
+    ')
+
     if [[ -n "${first_config}" ]]; then
-      local vpn_name
-      vpn_name=$(basename "${first_config}" .ovpn)
       cat > "${OVPN_SCRIPTS_DIR}/vpn.conf" <<EOF
-VPN_NAME="${vpn_name}"
-VPN_CONFIG_PATH="${first_config}"
-VPN_USER=""
-VPN_PASSWORD=""
+VPN_NAME="${first_config}"
 EOF
-      print_success "Created vpn.conf with default: ${vpn_name}"
-      print_warning "You'll need to configure credentials via the selection menu (right-click)"
+      print_success "Created vpn.conf with default profile: ${first_config}"
     else
       cat > "${OVPN_SCRIPTS_DIR}/vpn.conf" <<EOF
 VPN_NAME=""
-VPN_CONFIG_PATH=""
-VPN_USER=""
-VPN_PASSWORD=""
 EOF
-      print_warning "Created empty vpn.conf. Configure via the selection menu (right-click)"
+      print_warning "Created empty vpn.conf. Right-click the VPN icon to select a profile."
     fi
   else
     print_info "vpn.conf already exists, skipping..."
@@ -431,9 +412,12 @@ update_waybar_config() {
       "format": "{icon}",
       "format-icons": {
         "default": "",
-        "none": "󰻌",
+        "none": "󰻍",
         "connected": "󰦝",
-        "disconnected": "󰦞"
+        "disconnected": "󰦜",
+        "authenticating": "󱦛",
+        "connecting": "󱆣",
+        "error": "󰫝"
       },
       "interval": 3,
       "return-type": "json",
@@ -471,86 +455,18 @@ update_waybar_styles() {
     print_warning "style.css not found at ${style_file}"
   fi
 }
-configure_firewall() {
-  if command -v ufw &>/dev/null && sudo ufw status | grep -q "Status: active"; then
-    echo ""
-    print_warning "UFW Firewall Detected"
-    print_info "UFW often blocks VPN traffic on the 'tun' interface by default."
-    read -p "Would you like to allow VPN traffic (tun+) in UFW? (y/N) " -n 1 -r </dev/tty
-    echo
-    if [[ ${REPLY} =~ ^[Yy]$ ]]; then
-      if sudo ufw allow in on tun+ && sudo ufw allow out on tun+; then
-        print_success "Added UFW rules for tun+ interface"
-      else
-        print_warning "Failed to add UFW rules"
-      fi
-    fi
-  fi
-}
-
-configure_sudoers() {
-  echo ""
-  print_warning "Sudoers Configuration Required"
-  echo ""
-  print_info "To enable passwordless VPN toggling, openvpn and kill commands need to be added to sudoers."
-  print_warning "This allows running 'openvpn' and 'kill' commands without entering your password."
-  echo ""
-  
-  read -p "Would you like to configure sudoers now? (y/N) " -n 1 -r </dev/tty
-  echo
-
-  if [[ ${REPLY} =~ ^[Yy]$ ]]; then
-    print_info "Adding sudoers rule..."
-    
-    local user_group
-    if groups | grep -q wheel; then
-      user_group="wheel"
-    elif groups | grep -q sudo; then
-      user_group="sudo"
-    else
-      print_error "Could not determine your sudo group (wheel or sudo)"
-      user_group="wheel"
-      print_warning "Defaulting to 'wheel' group. You may need to adjust this."
-    fi
-
-    local sudoers_line="%${user_group} ALL=(ALL) NOPASSWD: /usr/bin/openvpn, /usr/bin/kill, /usr/bin/expect"
-    local temp_sudoers
-    temp_sudoers=$(mktemp)
-    
-    echo "${sudoers_line}" > "${temp_sudoers}"
-    
-    if sudo visudo -c -f "${temp_sudoers}" &>/dev/null; then
-      echo "${sudoers_line}" | sudo tee /etc/sudoers.d/openvpn-vpn-toggle > /dev/null
-      sudo chmod 440 /etc/sudoers.d/openvpn-vpn-toggle
-      print_success "Sudoers rule added successfully"
-    else
-      print_error "Sudoers validation failed"
-      rm "${temp_sudoers}"
-      exit 1
-    fi
-    
-    rm "${temp_sudoers}"
-  else
-    print_warning "Skipping sudoers configuration."
-    print_info "You'll need to manually add this line to sudoers (using 'sudo visudo'):"
-    echo "  %wheel ALL=(ALL) NOPASSWD: /usr/bin/openvpn, /usr/bin/kill, /usr/bin/expect"
-    echo ""
-    print_warning "Without this, you'll be prompted for your password when toggling VPN."
-  fi
-}
-
 show_completion_message() {
   echo ""
   print_success "Installation complete!"
   echo ""
   print_info "Next steps:"
   echo "  1. Restart Waybar (you'll be prompted next)"
-  echo "  2. Add .ovpn files to ${VPN_CONFIGS_PATH} with: cp file.ovpn ${VPN_CONFIGS_PATH}/"
-  echo "  3. Right-click the VPN icon to select VPN and enter credentials"
-  echo "  4. Left-click the VPN icon to toggle connection"
+  echo "  2. Import your CloudConnexa .ovpn profile if not already done:"
+  echo "     openvpn3 config-import --config ~/Downloads/myprofile.ovpn --name myprofile --persistent"
+  echo "  3. Right-click the VPN icon to select a profile"
+  echo "  4. Left-click the VPN icon to connect — your browser will open for SSO login"
   echo ""
-  print_info "For VPNBook, see: https://www.vpnbook.com/"
-  print_info "For ProtonVPN, see: https://protonvpn.com/support/linux-openvpn"
+  print_info "No sudo configuration required — openvpn3 runs as a user service."
   echo ""
 }
 

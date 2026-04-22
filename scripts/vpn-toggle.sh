@@ -1,114 +1,125 @@
 #!/bin/bash
 set -eEo pipefail
 
-# Source VPN configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "${SCRIPT_DIR}/vpn.conf"
+CONF_FILE="${SCRIPT_DIR}/vpn.conf"
+LOG_FILE="/tmp/vpn-toggle.log"
+SESSION_OUTPUT="/tmp/vpn-session-start.log"
 
-# PID file to track OpenVPN process
-PID_FILE="${SCRIPT_DIR}/vpn.pid"
+catch_errors() {
+  local exit_code=$?
+  echo "[$(date)] vpn-toggle.sh error (exit ${exit_code})" >> "${LOG_FILE}"
+  pkill -RTMIN+8 waybar 2>/dev/null || true
+}
 
-# Check if VPN is running
-if [[ -f "${PID_FILE}" ]] && ps -p $(cat "${PID_FILE}") > /dev/null 2>&1; then
-  # VPN is running, stop it
-  echo "Stopping VPN..."
-   sudo kill $(cat "${PID_FILE}")
-  rm -f "${PID_FILE}"
-  # Clean up auth file
-  rm -f "${SCRIPT_DIR}"/.vpn_auth_*
-  echo "VPN disconnected"
+exit_handler() {
+  pkill -RTMIN+8 waybar 2>/dev/null || true
+}
+
+trap catch_errors ERR
+trap exit_handler EXIT
+
+get_config_path() {
+  local config_name="$1"
+  openvpn3 configs-list --verbose 2>/dev/null | awk -v cfg="${config_name}" '
+    /^\/net\/openvpn\/v3\/configuration\// { path = $1 }
+    {
+      name = $0; sub(/[[:space:]].*$/, "", name)
+      if (name == cfg && path != "") { print path; exit }
+    }
+  '
+}
+
+get_session_status() {
+  local config_name="$1"
+  local output
+  output=$(openvpn3 sessions-list 2>/dev/null || echo "")
+
+  if [[ -z "${output}" ]] || echo "${output}" | grep -q "No sessions available"; then
+    echo "disconnected"
+    return
+  fi
+
+  local status_line
+  status_line=$(echo "${output}" | awk -v cfg="${config_name}" '
+    /Config name:/ {
+      val = $0; sub(/.*Config name:[[:space:]]*/, "", val)
+      in_block = (val == cfg) ? 1 : 0
+    }
+    in_block && /Status:/ { print; in_block = 0 }
+  ')
+
+  if [[ -z "${status_line}" ]]; then
+    echo "disconnected"
+  elif echo "${status_line}" | grep -qi "Client connected"; then
+    echo "connected"
+  elif echo "${status_line}" | grep -qi "auth\|Authenticat"; then
+    echo "authenticating"
+  elif echo "${status_line}" | grep -qi "Connecting\|Reconnecting"; then
+    echo "connecting"
+  else
+    echo "disconnected"
+  fi
+}
+
+echo "[$(date)] vpn-toggle.sh started" >> "${LOG_FILE}"
+
+if [[ ! -f "${CONF_FILE}" ]]; then
+  echo "[$(date)] vpn.conf not found" >> "${LOG_FILE}"
+  exit 1
+fi
+
+source "${CONF_FILE}"
+
+if [[ -z "${VPN_NAME:-}" ]]; then
+  echo "[$(date)] VPN_NAME not set in vpn.conf" >> "${LOG_FILE}"
+  exit 1
+fi
+
+current_status=$(get_session_status "${VPN_NAME}")
+echo "[$(date)] Current status: ${current_status}" >> "${LOG_FILE}"
+
+if [[ "${current_status}" == "connected" ]] || \
+   [[ "${current_status}" == "authenticating" ]] || \
+   [[ "${current_status}" == "connecting" ]]; then
+  echo "[$(date)] Disconnecting ${VPN_NAME}..." >> "${LOG_FILE}"
+  openvpn3 session-manage -c "${VPN_NAME}" --disconnect >> "${LOG_FILE}" 2>&1 || true
+  echo "[$(date)] Disconnected" >> "${LOG_FILE}"
 else
-  # VPN is not running, start it
-  config_file="${VPN_CONFIG_PATH}"
-  
-  if !  test -f "${config_file}"; then
-    echo "Error: Config file not found: ${config_file}"
+  echo "[$(date)] Connecting to ${VPN_NAME}..." >> "${LOG_FILE}"
+
+  config_path=$(get_config_path "${VPN_NAME}")
+  if [[ -z "${config_path}" ]]; then
+    echo "[$(date)] Config path not found for: ${VPN_NAME}" >> "${LOG_FILE}"
     exit 1
   fi
-  
-  # Check if credentials are present
-  AUTH_OPTS=()
-  auth_file=""
-  if [[ -n "${VPN_USER}" ]] && [[ -n "${VPN_PASSWORD}" ]]; then
-      # Create temporary auth file
-      auth_file="${SCRIPT_DIR}/.vpn_auth_${VPN_NAME}"
-      echo "${VPN_USER}" > "${auth_file}"
-      echo "${VPN_PASSWORD}" >> "${auth_file}"
-      chmod 600 "${auth_file}"
-      AUTH_OPTS+=("--auth-user-pass" "${auth_file}")
-  else
-      echo "No credentials found, attempting specific connection without auth..."
-  fi
-  
-  echo "Starting VPN..."
-  
-  # Log file for troubleshooting
-  LOG_FILE="/tmp/vpn-toggle.log"
+  echo "[$(date)] Config path: ${config_path}" >> "${LOG_FILE}"
 
-  # Create a temporary sanitized config to avoid issues with missing scripts (like update-resolv-conf)
-  # process substitution doesn't work well with sudo openvpn sometimes, so using a temp file
-  temp_config="${SCRIPT_DIR}/.vpn_config_sanitized_${VPN_NAME}.ovpn"
-  # Remove up/down scripts that might be missing, and reference to auth-user-pass in config (we handle it via CLI)
-  # We use || true to prevent script exit if grep returns non-zero (though unlikely for -v)
-  grep -vE "^\s*(up|down)\s+/etc/openvpn/update-resolv-conf" "${config_file}" | grep -vE "^\s*auth-user-pass" > "${temp_config}" || true
+  rm -f "${SESSION_OUTPUT}"
+  openvpn3 session-start --config-path "${config_path}" > "${SESSION_OUTPUT}" 2>&1 &
 
-  # Start OpenVPN with auth file
-  # Use --writepid to reliably store the PID
-  # Use --auth-retry nointeract to prevent hanging if auth fails/missing
-  if ! sudo openvpn --config "${temp_config}" \
-      "${AUTH_OPTS[@]}" \
-      --auth-retry nointeract \
-      --daemon \
-      --writepid "${PID_FILE}" \
-      --log "${LOG_FILE}"; then
-      echo "Error: Failed to start OpenVPN process."
-      echo "Check permissions or config validity."
-      exit 1
-  fi
-  
-  # Wait a moment for openvpn to initialize
-  sleep 2
-  
-  # Check if the process is actually running and connected
-  count=0
-  connected=false
-  while [[ $count -lt 10 ]]; do
-    if grep -q "Initialization Sequence Completed" "${LOG_FILE}"; then
-        connected=true
-        break
-    fi
-    # Check if process died
-    if ! [[ -f "${PID_FILE}" ]] || ! ps -p $(cat "${PID_FILE}") > /dev/null 2>&1; then
+  auth_opened=false
+  for attempt in $(seq 1 60); do
+    sleep 2
+    pkill -RTMIN+8 waybar 2>/dev/null || true
+
+    new_status=$(get_session_status "${VPN_NAME}")
+    echo "[$(date)] Poll ${attempt}: ${new_status}" >> "${LOG_FILE}"
+
+    if [[ "${new_status}" == "connected" ]]; then
+      echo "[$(date)] Connected successfully" >> "${LOG_FILE}"
       break
     fi
-    sleep 1
-    count=$((count+1))
+
+    if [[ "${auth_opened}" == "false" ]]; then
+      auth_url=$(grep -o 'https\?://[^[:space:]]*' "${SESSION_OUTPUT}" 2>/dev/null | head -1 || echo "")
+      if [[ -n "${auth_url}" ]]; then
+        echo "[$(date)] Opening auth URL: ${auth_url}" >> "${LOG_FILE}"
+        xdg-open "${auth_url}" &
+        auth_opened=true
+      fi
+    fi
   done
-  
-  if [[ "$connected" = true ]]; then
-    echo "VPN connection successful"
-    # Show status for Waybar (optional, but good for debugging)
-    tail -n 1 "${LOG_FILE}"
-    # Cleanup temp config (assuming openvpn has loaded it)
-    [[ -f "${temp_config}" ]] && rm -f "${temp_config}"
-  else
-    echo "Failed to connect to VPN (Timeout or Error). Logic check:"
-    echo "Check ${LOG_FILE} for details:"
-    if [[ -f "${LOG_FILE}" ]]; then
-        # Show the last few lines of errors
-        tail -n 10 "${LOG_FILE}"
-    fi
-    
-    # Cleanup: Kill the process if it's still hanging
-    if [[ -f "${PID_FILE}" ]]; then
-        pid=$(cat "${PID_FILE}")
-        if [[ -n "$pid" ]]; then
-             sudo kill "$pid" 2>/dev/null || true
-        fi
-        sudo rm -f "${PID_FILE}"
-    fi
-    [[ -n "${auth_file}" ]] && rm -f "${auth_file}"
-    [[ -f "${temp_config}" ]] && rm -f "${temp_config}"
-    exit 1
-  fi
+
+  rm -f "${SESSION_OUTPUT}"
 fi
